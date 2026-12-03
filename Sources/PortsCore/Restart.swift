@@ -109,6 +109,39 @@ public func setLoginItemWasEnabled() {
     UserDefaults(suiteName: defaultsSuite)?.set(true, forKey: "loginItemEnabled")
 }
 
+// MARK: - Keep stopped
+
+/// A server to stop again whenever it comes back, until `until`. Matched by folder and tool, so it's caught
+/// however it was restarted, even on another port.
+public struct KeptStopped: Codable, Equatable {
+    public let project: String
+    public let folder: String
+    public let name: String
+    public let until: Date
+
+    public func matches(_ server: Server) -> Bool { server.folder == folder && server.name == name }
+}
+
+public func keptStopped(now: Date = Date()) -> [KeptStopped] {
+    guard let data = UserDefaults(suiteName: defaultsSuite)?.data(forKey: "keptStopped"),
+          let all = try? JSONDecoder().decode([KeptStopped].self, from: data) else { return [] }
+    return all.filter { $0.until > now }
+}
+
+/// An hour is long enough for an agent to give up restarting it, short enough not to surprise anyone tomorrow.
+public func keepStopped(_ server: Server, for seconds: TimeInterval = 3600) {
+    let entry = KeptStopped(project: server.project, folder: server.folder, name: server.name, until: Date().addingTimeInterval(seconds))
+    saveKeptStopped(keptStopped().filter { !$0.matches(server) } + [entry])
+}
+
+public func releaseKeptStopped(_ entry: KeptStopped? = nil) {
+    saveKeptStopped(entry.map { gone in keptStopped().filter { $0 != gone } } ?? [])
+}
+
+func saveKeptStopped(_ entries: [KeptStopped]) {
+    UserDefaults(suiteName: defaultsSuite)?.set(try? JSONEncoder().encode(entries), forKey: "keptStopped")
+}
+
 // MARK: - Updates
 
 /// On unless turned off. The menu bar agent reads the same key without linking PortsCore.

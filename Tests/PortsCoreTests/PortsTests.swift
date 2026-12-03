@@ -37,10 +37,11 @@ final class ParsingTests: XCTestCase {
     }
 
     func testProcessRow() {
-        let row = parseProcesses("30101 30079 30073 501 11:28:02 S next-server (v14.2.15) \n")[30101]
+        let row = parseProcesses("30101 30079 30073 501 11:28:02 S ttys002 next-server (v14.2.15) \n")[30101]
         XCTAssertEqual(row?.pgid, 30073)
         XCTAssertEqual(row?.command, "next-server (v14.2.15) ")
-        XCTAssertEqual(parseProcesses("9 1 9 501 00:01 Z+ \n")[9]?.isZombie, true)
+        XCTAssertEqual(row?.tty, "ttys002")
+        XCTAssertEqual(parseProcesses("9 1 9 501 00:01 Z+ ?? \n")[9]?.isZombie, true)
     }
 
     func testDevServerFilter() {
@@ -71,6 +72,54 @@ final class ParsingTests: XCTestCase {
         XCTAssertEqual(startedBy(["TERM_PROGRAM": "Apple_Terminal"]), "Terminal")
         XCTAssertEqual(startedBy(["REX_BLOCK": "b"]), "rex")
         XCTAssertNil(startedBy([:]))
+        XCTAssertEqual(startedBy(["TERM_PROGRAM": "iTerm.app"], agent: "Codex"), "Codex in iTerm")
+    }
+
+    func testFindsWhoStartedItAndWhoWillRestartIt() {
+        func row(_ pid: Int32, _ ppid: Int32, _ pgid: Int32, _ tty: String, _ command: String) -> ProcessInfoRow {
+            ProcessInfoRow(pid: pid, ppid: ppid, pgid: pgid, uid: 501, elapsed: 0, isZombie: false, tty: tty, command: command)
+        }
+        let processes: [Int32: ProcessInfoRow] = [
+            1: row(1, 0, 1, "??", "/sbin/launchd"),
+            100: row(100, 1, 100, "??", "/Applications/iTerm.app/Contents/MacOS/iTerm2"),
+            // Claude Code runs each command in a shell of its own process group, so Stop leaves claude running.
+            200: row(200, 100, 200, "ttys002", "claude --resume"),
+            300: row(300, 200, 300, "??", "/bin/zsh -c npm run dev"),
+            301: row(301, 300, 300, "??", "node /a/node_modules/.bin/next dev"),
+            400: row(400, 1, 400, "??", "PM2 v5.3.1: God Daemon (/Users/a/.pm2)"),
+            410: row(410, 400, 410, "??", "node /a/server.js"),
+            500: row(500, 1, 500, "??", "node server.mjs"),
+            600: row(600, 100, 600, "ttys004", "-zsh"),
+            610: row(610, 600, 610, "ttys004", "node /a/node_modules/.bin/vite"),
+            700: row(700, 600, 700, "ttys004", "/bin/sh -c while true; do node server.mjs; sleep 1; done"),
+            710: row(710, 700, 710, "ttys004", "node server.mjs"),
+        ]
+        XCTAssertEqual(origin(pgid: 300, processes: processes, env: ["CLAUDECODE": "1"]),
+                       Origin(agent: "Claude Code", session: "ttys002", sessionOpen: true, restarter: "Claude Code"))
+        XCTAssertEqual(origin(pgid: 410, processes: processes, env: [:]), Origin(restarter: "pm2"))
+        XCTAssertEqual(origin(pgid: 500, processes: processes, env: ["CLAUDECODE": "1"]),
+                       Origin(agent: "Claude Code", sessionOpen: false), "its session closed")
+        XCTAssertEqual(origin(pgid: 610, processes: processes, env: [:]), Origin(session: "ttys004"), "a terminal won't restart it")
+        XCTAssertEqual(origin(pgid: 710, processes: processes, env: [:]).restarter, "a shell loop")
+        XCTAssertEqual(sentence("a shell loop"), "A shell loop")
+    }
+
+    func testDescribesAndWarns() {
+        func server(startedBy: String?, session: String?, open: Bool?, restarter: String?) -> Server {
+            Server(id: 1, name: "next dev", project: "shop", folder: "/a", ports: [3000], memory: 0, uptime: 0, openToNetwork: false,
+                   startedBy: startedBy, session: session, sessionOpen: open, restarter: restarter, idle: false, isDevServer: true)
+        }
+        let live = server(startedBy: "Claude Code in iTerm", session: "ttys002", open: true, restarter: "Claude Code")
+        XCTAssertEqual(describeOrigin(live), "Claude Code in iTerm · ttys002")
+        XCTAssertEqual(restartWarning(live), "Claude Code in ttys002 is still running and may start it again.")
+        let closed = server(startedBy: "Claude Code", session: nil, open: false, restarter: nil)
+        XCTAssertEqual(describeOrigin(closed), "Claude Code · session closed")
+        XCTAssertNil(restartWarning(closed))
+        let managed = server(startedBy: "VS Code", session: nil, open: nil, restarter: "pm2")
+        XCTAssertEqual(describeOrigin(managed), "VS Code · run by pm2")
+        XCTAssertEqual(restartWarning(managed), "pm2 runs it and will probably start it again.")
+        XCTAssertEqual(restartedBy(managed), "pm2 restarted shop")
+        XCTAssertEqual(restartedBy(closed), "shop came back", "the environment says who started it, not who restarted it")
     }
 
     func testRefusesGroupsItCouldHarm() {
@@ -191,6 +240,27 @@ final class LiveServerTests: XCTestCase {
         XCTAssertFalse(isInstalled("/Users/a/Downloads/Ports.app", home: "/Users/a"))
         XCTAssertFalse(isInstalled("/Volumes/Ports/Ports.app", home: "/Users/a"))
         XCTAssertFalse(isInstalled("/private/var/folders/x/AppTranslocation/y/d/Ports.app", home: "/Users/a"))
+    }
+
+    func testNoticesARestartFromOutsideTheGroupAndKeepsItStopped() throws {
+        // A loop outside the server's group, like an agent or a process manager: Stop can't reach it.
+        let port = 38475
+        let server = try launch("while true; do /usr/bin/perl -e 'setpgrp; exec @ARGV' /usr/bin/python3 -m http.server \(port) --bind 127.0.0.1; sleep 2; done", port: port)
+        addTeardownBlock {
+            for running in (try? scan()) ?? [] where running.ports.contains(port) { kill(-running.id, SIGKILL) }
+        }
+        XCTAssertEqual(try stop(server), .stopped, "quiet for the half-second check")
+        let back = try XCTUnwrap(try waitForReturn(of: [server]), "the watch sees it come back")
+        XCTAssertLessThan(back.after, 10)
+        XCTAssertNotEqual(back.server.id, server.id)
+        XCTAssertEqual(back.server.restarter, "a shell loop", "and names what brought it back")
+
+        keepStopped(back.server)
+        let kept = try XCTUnwrap(keptStopped().first { $0.matches(back.server) })
+        addTeardownBlock { releaseKeptStopped(kept) }
+        XCTAssertEqual(enforceKeptStopped(try scan()).map(\.id), [back.server.id], "stopped again")
+        releaseKeptStopped(kept)
+        XCTAssertNil(keptStopped().first { $0 == kept })
     }
 
     func testStaleServerIsNotSignalled() throws {

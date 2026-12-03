@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-public let portsVersion = "0.1.0"
+public let portsVersion = "0.1.1"
 
 /// One running server: every process in a process group that listens on a port.
 public struct Server: Identifiable, Codable, Equatable {
@@ -14,6 +14,12 @@ public struct Server: Identifiable, Codable, Equatable {
     public let uptime: Int
     public let openToNetwork: Bool
     public let startedBy: String?
+    /// The terminal the session that started it runs in, such as ttys012.
+    public let session: String?
+    /// Whether that session is still running: false once the agent that started it has exited, nil if unknown.
+    public let sessionOpen: Bool?
+    /// What will probably start it again after a stop: a live agent session or a process manager outside the group.
+    public let restarter: String?
     public let idle: Bool
     public let isDevServer: Bool
 }
@@ -44,6 +50,8 @@ public func scan() throws -> [Server] {
         let uptime = pids.map { processes[$0]!.elapsed }.max() ?? 0
         let connected = pids.contains { !listeners[$0]!.connected.isEmpty }
         let folder = pids.compactMap { folders[$0] }.first ?? ""
+        let environment = isDev ? env(of: members.map(\.pid)) : [:]
+        let from = isDev ? origin(pgid: pgid, processes: processes, env: environment) : Origin()
         return Server(
             id: pgid,
             name: serverName(listener: processes[pids[0]]!.command, members: members.map(\.command)),
@@ -53,7 +61,10 @@ public func scan() throws -> [Server] {
             memory: members.reduce(0) { $0 + (footprint($1.pid) ?? 0) },
             uptime: uptime,
             openToNetwork: pids.contains { listeners[$0]!.open },
-            startedBy: isDev ? startedBy(env(of: members.map(\.pid))) : nil,
+            startedBy: isDev ? startedBy(environment, agent: from.agent) : nil,
+            session: from.session,
+            sessionOpen: from.sessionOpen,
+            restarter: from.restarter,
             idle: !connected && uptime >= idleAfterSeconds,
             isDevServer: isDev
         )
@@ -133,21 +144,22 @@ struct ProcessInfoRow {
     let uid: UInt32
     let elapsed: Int
     let isZombie: Bool
+    var tty = "??"
     let command: String
 }
 
 func processList() throws -> [Int32: ProcessInfoRow] {
-    parseProcesses(try run("/bin/ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,uid=,etime=,stat=,command="]))
+    parseProcesses(try run("/bin/ps", ["-A", "-ww", "-o", "pid=,ppid=,pgid=,uid=,etime=,stat=,tty=,command="]))
 }
 
 func parseProcesses(_ output: String) -> [Int32: ProcessInfoRow] {
     var result: [Int32: ProcessInfoRow] = [:]
     for line in output.split(separator: "\n") {
-        let f = line.split(maxSplits: 6, omittingEmptySubsequences: true, whereSeparator: { $0 == " " })
-        guard f.count >= 6, let pid = Int32(f[0]), let ppid = Int32(f[1]), let pgid = Int32(f[2]), let uid = UInt32(f[3]) else { continue }
+        let f = line.split(maxSplits: 7, omittingEmptySubsequences: true, whereSeparator: { $0 == " " })
+        guard f.count >= 7, let pid = Int32(f[0]), let ppid = Int32(f[1]), let pgid = Int32(f[2]), let uid = UInt32(f[3]) else { continue }
         result[pid] = ProcessInfoRow(
             pid: pid, ppid: ppid, pgid: pgid, uid: uid, elapsed: parseElapsed(String(f[4])),
-            isZombie: f[5].hasPrefix("Z"), command: f.count > 6 ? String(f[6]) : "")
+            isZombie: f[5].hasPrefix("Z"), tty: String(f[6]), command: f.count > 7 ? String(f[7]) : "")
     }
     return result
 }
@@ -220,13 +232,94 @@ func env(of pids: [Int32]) -> [String: String] {
     return found
 }
 
-func startedBy(_ env: [String: String]) -> String? {
+/// `agent` is the one found among the server's parents, which beats what the environment says.
+func startedBy(_ env: [String: String], agent: String? = nil) -> String? {
     var terminal = env["TERM_PROGRAM"].map { ["Apple_Terminal": "Terminal", "iTerm.app": "iTerm", "vscode": "VS Code"][$0] ?? $0 }
     if terminal == nil, env["REX_BLOCK"] != nil { terminal = "rex" }
     if env["TMUX_PANE"] != nil { terminal = "tmux" }
-    if env["CLAUDECODE"] != nil { return terminal.map { "Claude Code in \($0)" } ?? "Claude Code" }
-    return terminal
+    guard let agent = agent ?? (env["CLAUDECODE"] != nil ? "Claude Code" : nil) else { return terminal }
+    return terminal.map { "\(agent) in \($0)" } ?? agent
 }
+
+// MARK: - Origin
+
+/// Coding agents, by the program they run as.
+let agentNames = ["claude": "Claude Code", "codex": "Codex", "aider": "Aider", "cursor-agent": "Cursor", "gemini": "Gemini CLI",
+                  "opencode": "opencode", "amp": "Amp", "goose": "Goose"]
+/// Programs that start a server again when it exits.
+let supervisorNames = ["pm2": "pm2", "nodemon": "nodemon", "concurrently": "concurrently", "turbo": "Turborepo", "npm-run-all": "npm-run-all",
+                       "foreman": "foreman", "overmind": "overmind", "honcho": "honcho", "watchexec": "watchexec", "air": "air", "tilt": "Tilt"]
+
+/// The program a command runs: its first word, and the script when that's an interpreter such as node.
+func programs(_ command: String) -> [String] {
+    command.split(separator: " ").prefix(2).map { String($0.split(separator: "/").last ?? "").lowercased() }
+}
+
+struct Origin: Equatable {
+    var agent: String?
+    var session: String?
+    var sessionOpen: Bool?
+    var restarter: String?
+}
+
+/// Who started the server and who may start it again: the first agent among the parents of the process that
+/// began the group, and any process manager on the way to it. Stopping the group leaves all of those running.
+func origin(pgid: Int32, processes: [Int32: ProcessInfoRow], env: [String: String]) -> Origin {
+    var result = Origin()
+    guard let top = processes.values.filter({ $0.pgid == pgid && !$0.isZombie && processes[$0.ppid]?.pgid != pgid })
+            .min(by: { $0.pid < $1.pid }) else { return result }
+    if top.tty != "??" { result.session = top.tty }
+    var pid = top.ppid
+    for _ in 0..<64 {
+        guard pid > 1, let row = processes[pid] else { break }
+        let names = programs(row.command)
+        if result.restarter == nil, let supervisor = names.lazy.compactMap({ supervisorNames[$0] }).first { result.restarter = supervisor }
+        // `while true; do npm run dev; done` and the like: the loop's shell sits outside the server's group.
+        if result.restarter == nil, shells.contains(names.first ?? ""), row.command.contains("; do ") { result.restarter = "a shell loop" }
+        if let agent = names.lazy.compactMap({ agentNames[$0] }).first {
+            result.agent = agent
+            result.sessionOpen = true
+            if row.tty != "??" { result.session = row.tty }
+            result.restarter = result.restarter ?? agent
+            return result
+        }
+        pid = row.ppid
+    }
+    // The agent's mark stays in the environment after its session ends and the server is handed to launchd.
+    if env["CLAUDECODE"] != nil {
+        result.agent = "Claude Code"
+        result.sessionOpen = false
+    }
+    return result
+}
+
+/// Who started it, its terminal, and whether that session is still open, for the panel and the terminal command.
+public func describeOrigin(_ server: Server) -> String? {
+    var parts = [String]()
+    if let startedBy = server.startedBy { parts.append(startedBy) }
+    if let session = server.session { parts.append(session) }
+    if server.sessionOpen == false { parts.append("session closed") }
+    if let restarter = server.restarter, !(server.startedBy ?? "").hasPrefix(restarter) { parts.append("run by \(restarter)") }
+    return parts.isEmpty ? nil : parts.joined(separator: " · ")
+}
+
+/// Said before a stop, when something will probably start the server again.
+public func restartWarning(_ server: Server) -> String? {
+    guard let restarter = server.restarter else { return nil }
+    let place = server.session.map { " in \($0)" } ?? ""
+    return agentNames.values.contains(restarter)
+        ? "\(restarter)\(place) is still running and may start it again."
+        : "\(sentence(restarter)) runs it and will probably start it again."
+}
+
+/// What restarted a server, as the start of a sentence. Only what was found among its parents is named:
+/// the environment says who started it, which isn't always who started it again.
+public func restartedBy(_ server: Server) -> String {
+    server.restarter.map { "\(sentence($0)) restarted \(server.project)" } ?? "\(server.project) came back"
+}
+
+/// Names keep their case (pm2, opencode); only a description such as "a shell loop" takes a capital.
+func sentence(_ words: String) -> String { words.hasPrefix("a ") ? "A" + words.dropFirst() : words }
 
 // MARK: - Stopping
 
@@ -238,7 +331,7 @@ public enum StopResult: Equatable {
     case restarted(port: Int)
 }
 
-let agentCommands: Set<String> = ["claude", "codex", "aider", "cursor-agent"]
+let agentCommands = Set(agentNames.keys)
 
 /// Why this group must not be signalled, if it mustn't. Signalling a group takes every member with it,
 /// so a server sharing a group with an agent or this tool's own terminal would take those down too.
@@ -280,6 +373,35 @@ func stopCurrent(_ server: Server) throws -> StopResult {
     let listening = Set(sockets.values.flatMap(\.ports))
     if let port = server.ports.first(where: listening.contains) { return .restarted(port: port) }
     return .stopped
+}
+
+/// The same server started again: from the same folder with the same tool, or on one of its ports.
+public func isSameServer(_ a: Server, _ b: Server) -> Bool {
+    (a.folder == b.folder && a.name == b.name) || !Set(a.ports).isDisjoint(with: b.ports)
+}
+
+/// After a stop, watches whether something starts any of these servers again. A restart rarely listens within
+/// the stop's own half-second check: most dev servers take 2 to 10 seconds. Returns the first that came back,
+/// as it runs now, and how long it took.
+public func waitForReturn(of stopped: [Server], seconds: Double = 15, every interval: Double = 1) throws -> (server: Server, after: Double)? {
+    let start = Date()
+    while Date().timeIntervalSince(start) < seconds {
+        usleep(useconds_t(interval * 1_000_000))
+        let running = try scan()
+        for old in stopped {
+            if let back = running.first(where: { $0.id != old.id && isSameServer($0, old) }) { return (back, Date().timeIntervalSince(start)) }
+        }
+    }
+    return nil
+}
+
+/// Stops every running server the person asked to keep stopped. The menu bar runs this with each scan.
+public func enforceKeptStopped(_ servers: [Server]) -> [Server] {
+    let kept = keptStopped()
+    guard !kept.isEmpty else { return [] }
+    return servers.filter { server in
+        server.isDevServer && kept.contains { $0.matches(server) } && (try? stopCurrent(server)) == .stopped
+    }
 }
 
 func waitUntilGone(_ pgid: Int32, seconds: Double) throws -> Bool {

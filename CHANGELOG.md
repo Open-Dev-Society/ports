@@ -4,6 +4,15 @@ Notable changes to Ports. The format follows [Keep a Changelog](https://keepacha
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-03
+
+### Added
+
+- Which session started each server: the coding agent (Claude Code, Codex, Aider, Cursor, Gemini CLI, opencode, Amp, Goose) or terminal, its terminal tab, and whether that session has since closed.
+- A warning before you stop a server that a live agent session or a process manager such as pm2, nodemon or a shell loop will probably start again.
+- After a stop, Ports watches for 15 seconds instead of half a second, and says what restarted the server if it comes back.
+- Keep Stopped: a server that keeps coming back is stopped again whenever it returns, for an hour. In the terminal: `ports stop PORT --keep`, and `ports release` to undo it.
+
 ## [0.1.0] - 2026-11-08
 
 First public release. Its files were replaced on 2026-11-08 with this build, which adds automatic updates; copies downloaded before then don't update themselves, so download it again.
@@ -25,5 +34,6 @@ First public release. Its files were replaced on 2026-11-08 with this build, whi
 - A disk image you install from by plugging Ports into a port.
 - Universal build for Apple silicon and Intel.
 
-[Unreleased]: https://github.com/Open-Dev-Society/ports/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Open-Dev-Society/ports/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Open-Dev-Society/ports/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Open-Dev-Society/ports/releases/tag/v0.1.0

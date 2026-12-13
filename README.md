@@ -43,7 +43,8 @@ Existing tools answer "what's on this port?". Ports answers "what's running that
 - **Real memory figures.** Uses the same number as Activity Monitor. Plain RSS can read 11 MB for a server really using 3.7 GB, because most of it is swapped out.
 - **See what matters at a glance.** One tile per server, sized by memory and grouped by project, against a budget you can change.
 - **Only your dev servers.** Spotify, AirPlay and other apps or system services stay hidden.
-- **Who started it.** Shows when Claude Code or a terminal such as iTerm or VS Code started a server, when it can tell, and traces agent worktrees back to their project.
+- **Who started it, and which session.** Names the coding agent (Claude Code, Codex, Aider, Cursor and others) or terminal that started each server, its terminal tab, and whether that session is still open. Traces agent worktrees back to their project.
+- **Servers that come back.** Says before you stop a server what will probably start it again, watches for 15 seconds afterwards, names what restarted it, and can keep it stopped for an hour.
 - **Open to the network?** Flags servers that others on your Wi-Fi may be able to reach.
 - **Stop the whole server.** Signals the process group, so `pnpm` or `next dev` can't bring it straight back.
 - **Stop every idle server at once**, with five seconds to undo.
@@ -74,12 +75,13 @@ Click the port icon in the menu bar.
 | **Moon icon** | Idle: up for at least three hours with nothing connected. An open browser tab counts as connected. |
 | **Stop Idle** | Stops every idle server straight away, without confirming. |
 | **Undo** | Appears for five seconds after a stop and starts those servers again. Closing the panel makes the stop final. |
+| **Keep Stopped** | Appears when a server you stopped comes back. Ports then stops it whenever it returns, for an hour. Release it early from the gear. |
 | **Gear** | Open at Login, Memory Budget, Check for Updates and Quit. |
 
 The budget is a guide you choose. It starts at a quarter of your Mac's memory, and nothing is stopped when you go over it.
 
 > [!NOTE]
-> **If a stopped server comes back,** something started it again. Coding agents are often told when a server they started exits, and may restart it because they assume it crashed. Tell the agent you don't need the server, or close its session, then stop it again.
+> **If a stopped server comes back,** something started it again. Coding agents run each command in a process group of its own, so stopping the server leaves the agent running; it's told the server exited and often starts it again, assuming it crashed. Ports says which session started a server and warns before you stop it. If it comes back anyway, tell the agent you don't need the server, close its session, or press **Keep Stopped**.
 
 ## Use it from the terminal
 
@@ -95,6 +97,8 @@ ports                  list dev servers
 ports --all            include apps and system services
 ports stop PORT...     stop the servers on these ports (asks first)
 ports stop PORT... -y  stop without asking
+ports stop PORT --keep stop it again whenever it comes back, for an hour
+ports release          stop keeping servers stopped
 ports --version        show the version
 ```
 

@@ -24,6 +24,10 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var confirming = false
     private var working: String?
     private var message: String?
+    /// A server that something started again within seconds of being stopped, as it runs now.
+    private var returned: Server?
+    /// Bumped by Undo, so a watch that started before it doesn't mistake Undo's restart for something else's.
+    private var watchGeneration = 0
     /// The page of the first-run welcome being shown, or nil once it's done.
     private var welcomeStep: Int?
 
@@ -233,7 +237,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let port = server.ports.first.map { ":\($0)" } ?? ""
         let more = server.ports.count > 1 ? " +\(server.ports.count - 1)" : ""
-        let who = server.startedBy.map { " · \($0)" } ?? ""
+        let who = describeOrigin(server).map { " · \($0)" } ?? ""
         let details = text("\(server.name) · \(port)\(more) · \(formatUptime(server.uptime))\(who)", font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
         details.toolTip = server.folder
         var views: [NSView] = [details, spacer()]
@@ -296,8 +300,18 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             return line
         }
+        if let back = returned {
+            let label = text(restartedBy(back), font: .systemFont(ofSize: 12), color: .secondaryLabelColor)
+            label.toolTip = back.session.map { "Its session is in \($0). Tell it you don't need the server, or close it." }
+            let keep = button("Keep Stopped", action: #selector(keepStoppedPressed), label: "Stop \(back.project) again whenever it comes back, for an hour")
+            keep.bezelColor = .controlAccentColor
+            return row([icon("arrow.clockwise", color: .systemOrange), label, spacer(), keep], spacing: 6)
+        }
         if let message {
-            return row([icon("exclamationmark.triangle", color: .systemOrange), text(message, font: .systemFont(ofSize: 12), color: .secondaryLabelColor)], spacing: 6)
+            let line = row([icon("exclamationmark.triangle", color: .systemOrange),
+                            paragraph(message, width: panelWidth - 20, font: .systemFont(ofSize: 12), color: .secondaryLabelColor)], spacing: 6)
+            line.alignment = .top
+            return line
         }
         let reachable = servers.filter(\.openToNetwork).count
         guard reachable > 0 || !idle.isEmpty else { return nil }
@@ -445,6 +459,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func keepPressed() {
         confirming = false
+        message = nil
         rebuild()
     }
 
@@ -452,6 +467,8 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         guard let server = servers.first(where: { "\($0.id)" == selected }) else { return }
         guard confirming else {
             confirming = true
+            // Before it happens, not after: what will probably bring it straight back.
+            message = restartWarning(server)
             rebuild()
             return
         }
@@ -472,6 +489,7 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func stopServers(_ targets: [Server]) {
         DispatchQueue.global(qos: .userInitiated).async {
             var done: [StoppedServer] = []
+            var gone: [Server] = []
             var failure: String?
             var restartable = true
             // The panel opens with the agent's last scan, so a tile may name a server that has since restarted.
@@ -481,9 +499,10 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 let recipe = restartRecipe(for: server)
                 switch try? stop(server) {
                 case .stopped?, .alreadyGone?:
+                    gone.append(server)
                     if let recipe { done.append(recipe) } else { restartable = false }
                 case .refused(let reason)?: failure = "\(server.project) left running. \(reason)"
-                case .restarted?: failure = "Stopped \(server.project), but something started it again."
+                case .restarted?: gone.append(server)
                 case .stillRunning?, nil: failure = "Couldn't stop \(server.project)."
                 }
             }
@@ -493,7 +512,43 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.stopped = done + self.stopped.filter { old in !done.contains { $0.id == old.id } }
                 self.servers.removeAll { targets.map(\.id).contains($0.id) }
                 self.message = failure
+                self.returned = nil
                 if !self.stopped.isEmpty { self.startUndoCountdown() }
+                self.rebuild()
+                self.rescan()
+                self.watchForReturn(gone)
+            }
+        }
+    }
+
+    /// A quiet port straight after a stop proves nothing: restarts take seconds. Watches while the panel is open.
+    private func watchForReturn(_ gone: [Server]) {
+        guard !gone.isEmpty else { return }
+        let generation = watchGeneration
+        DispatchQueue.global(qos: .utility).async {
+            let back = try? waitForReturn(of: gone)
+            DispatchQueue.main.async {
+                guard let back, generation == self.watchGeneration else { return }
+                self.returned = back.server
+                self.stopped.removeAll { $0.project == back.server.project }
+                self.rebuild()
+                self.rescan()
+            }
+        }
+    }
+
+    @objc private func keepStoppedPressed() {
+        guard let server = returned else { return }
+        returned = nil
+        keepStopped(server)
+        message = "Keeping \(server.project) stopped for an hour, even if it comes back."
+        working = "\(server.id)"
+        rebuild()
+        DispatchQueue.global(qos: .userInitiated).async {
+            _ = try? stop(server)
+            DispatchQueue.main.async {
+                self.working = nil
+                self.servers.removeAll { $0.id == server.id }
                 self.rebuild()
                 self.rescan()
             }
@@ -520,6 +575,8 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     @objc private func undoPressed() {
         undoTimer?.invalidate()
+        watchGeneration += 1
+        returned = nil
         let list = stopped
         starting = true
         message = nil
@@ -560,6 +617,25 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let budgetItem = NSMenuItem(title: "Memory Budget", action: nil, keyEquivalent: "")
         budgetItem.submenu = budgets
         menu.addItem(budgetItem)
+        let kept = keptStopped()
+        if !kept.isEmpty {
+            let list = NSMenu()
+            for entry in kept {
+                let minutes = max(Int(entry.until.timeIntervalSinceNow / 60), 1)
+                let item = NSMenuItem(title: "\(entry.project) · \(minutes) min left", action: #selector(releaseKept(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = entry.folder + "\n" + entry.name
+                item.toolTip = "Stop keeping it stopped"
+                list.addItem(item)
+            }
+            list.addItem(.separator())
+            let all = NSMenuItem(title: "Release All", action: #selector(releaseKept(_:)), keyEquivalent: "")
+            all.target = self
+            list.addItem(all)
+            let keptItem = NSMenuItem(title: "Kept Stopped", action: nil, keyEquivalent: "")
+            keptItem.submenu = list
+            menu.addItem(keptItem)
+        }
         menu.addItem(.separator())
         let check = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         check.target = self
@@ -573,6 +649,11 @@ final class PanelApp: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         quit.target = self
         menu.addItem(quit)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    @objc private func releaseKept(_ sender: NSMenuItem) {
+        guard let key = sender.representedObject as? String else { return releaseKeptStopped() }
+        if let entry = keptStopped().first(where: { $0.folder + "\n" + $0.name == key }) { releaseKeptStopped(entry) }
     }
 
     @objc private func setBudget(_ sender: NSMenuItem) {
